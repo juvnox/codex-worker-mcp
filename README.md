@@ -253,6 +253,12 @@ python -m unittest discover -s tests -v
 
 ---
 
+## 社区
+
+感谢 [LINUX DO](https://linux.do) 社区的交流与支持，欢迎在社区与仓库 Issue 中反馈使用体验与改进建议。
+
+---
+
 ## License
 
 [MIT](./LICENSE)
