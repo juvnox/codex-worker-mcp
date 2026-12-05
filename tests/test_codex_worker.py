@@ -76,18 +76,30 @@ class WorkerTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_single_defaults_to_no_git(self):
-        class FakeCLI:
-            returncode = 0
-            def __init__(self, cmd, **kw):
-                self.prompt = kw["stdin"].read().decode()
-                if "special-criterion" not in self.prompt:
+        class FakeServer:
+            def run_turn(self, **kw):
+                if "special-criterion" not in kw["prompt"]:
                     raise AssertionError("missing prompt")
-                Path(cmd[cmd.index("-o") + 1]).write_text("fixture answer", encoding="utf8")
-            def wait(self, timeout):
-                return 0
-        with patch.object(cw, "resolve_execution_config", return_value=([], None, "read-only", "")), patch.object(
+                return {
+                    "thread_id": "t-1",
+                    "turn_id": "turn-1",
+                    "model": "test-model",
+                    "reasoning_effort": "low",
+                    "sandbox": kw["sandbox"],
+                    "cli_service_tier": "default",
+                    "status": "completed",
+                    "error": None,
+                    "reply": "fixture answer",
+                    "dispatched": True,
+                    "foreign_events": 0,
+                    "startup_ms": 5,
+                    "codex_ms": 10,
+                }
+            def stderr_tail(self):
+                return ""
+        with patch.object(cw, "resolve_execution_config", return_value=({"model": None, "effort": None, "service_tier": None}, None, "read-only", "")), patch.object(
             cw, "find_codex_cli", return_value="test-cli"
-        ), patch.object(cw.subprocess, "Popen", FakeCLI), patch.object(cw, "observe_git") as git:
+        ), patch.object(cw, "get_app_server", return_value=FakeServer()), patch.object(cw, "observe_git") as git:
             r = call(cw.TOOL_SINGLE, background=False, workspace=str(ROOT), task="special-criterion")
             self.assertEqual(r["summary"], "fixture answer")
             git.assert_not_called()

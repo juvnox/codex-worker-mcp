@@ -25,7 +25,7 @@
 很多人在做多 Agent 协作时，往往要跳出官方 IDE，去折腾各种第三方多 Agent 框架或外部套壳工具。这个插件的初衷很简单——**不脱离 Antigravity 官方 Harness，用最克制、最合规的方式把两家优势拼在一起**：
 
 - **各取所长（大脑 + 执行器）**：Antigravity（Gemini）的沟通体验、任务拆解、编排决策和规则把控非常顺手；把重度编码、复杂后端改动和批量独立子任务交给本机 Codex CLI 执行，相当于把“规划编排”留在 Antigravity，把“执行引擎”换成 Codex，整体交互体验与官方原生工作流高度一致。
-- **零封号风险、纯标准协议**：全程运行在 Antigravity 官方插件体系内，通过标准 **stdio MCP 协议**拉起你本机已登录的官方 Codex CLI（`codex exec`）。**不做 API 反代、不魔改客户端、不绕过官方机制**，无需打开 Codex 桌面 App，也不会打断你正在用的 Codex 聊天窗口。
+- **零封号风险、纯标准协议**：全程运行在 Antigravity 官方插件体系内，通过标准 **stdio MCP 协议**对接本机常驻的官方 `codex app-server`（与官方 IDE 扩展同一通道）。**不做 API 反代、不魔改客户端、不绕过官方机制**，无需打开 Codex 桌面 App，也不会打断你正在用的 Codex 聊天窗口。
 - **开箱即用、零依赖**：纯 Python 标准库实现，自带 `rules/AGENTS.md` 路由规则（自动约束主 Agent 直接派单、不开多余的中转子代理），装完启用即可生效。
 
 ---
@@ -45,7 +45,7 @@
 ## 环境前置
 
 1. **Python 3.11+**（仅使用标准库，含 `tomllib`，无需 `pip install` 任何依赖）
-2. **本机 Codex CLI**（`codex` / `codex.exe` / `codex.cmd`）已安装并完成登录，终端可直接运行 `codex exec`
+2. **本机 Codex CLI**（支持 `codex app-server` 的版本，`codex` / `codex.exe` / `codex.cmd`）已安装并完成登录
    - 服务端会优先读取 `$CODEX_HOME/config.toml`（默认 `~/.codex/config.toml`）中的 `CODEX_CLI_PATH`，未配置时自动从 `PATH` 查找。
 3. **Antigravity**（支持 `~/.gemini/config/plugins/` 本地插件加载）
 
@@ -212,11 +212,11 @@ EOF
 - **不主动唤醒宿主**：后台任务完成后不会主动推送事件，需由主 Agent 调用 `codex_get_result` 等待或查询。
 - **同参去重**：同一服务进程内，规范化路径与默认参数完全一致的在途请求会复用同一执行实例；任务完成后再次派发才会启动新执行。
 - **耗时口径**：
-  - `startup_ms`：服务端进入单个子任务到 Codex CLI 进程启动的耗时（不含宿主排队）。
-  - `codex_ms`：Codex CLI 进程运行耗时（单任务详情）。
+  - `startup_ms`：服务端进入单个子任务到 `turn/start` 发出的耗时（不含宿主排队）。
+  - `codex_ms`：常驻 `codex app-server` 执行该轮任务的耗时（单任务详情）。
   - `verify_ms`：服务端执行 `verify_cmd` 的耗时（单任务详情 / 批次共享验收）。
   - `elapsed_ms`：单个子任务含验收的总耗时（不含宿主排队）。
-- **并发与超限**：实际吞吐受本机资源与上游模型配额限制；超时后服务端尝试终止任务进程（Windows 使用 `taskkill /F /T`，POSIX 终止独立进程组，脱离该组的进程除外）。
+- **并发、超时与断线边界**：实际吞吐受本机资源与上游模型配额限制；任务超时时向 `app-server` 发送 `turn/interrupt` 中断当前任务而不影响同进程其他并发任务，验收命令超时会终止整个进程树（Windows 使用 `taskkill /F /T`，POSIX 终止独立进程组）。已发出的任务若遇 `app-server` 断线将直接报失败，**绝不自动重跑**，防止写任务产生重复副作用。
 
 ---
 

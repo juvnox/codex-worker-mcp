@@ -1,9 +1,11 @@
-"""Local Codex CLI dispatcher for Antigravity (stdio MCP)."""
+"""Local Codex CLI dispatcher for Antigravity (stdio MCP over resident codex app-server)."""
+import atexit
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import shutil
 import signal
@@ -15,11 +17,19 @@ import time
 import tomllib
 import uuid
 
+VERSION = "2.0.0"
+SERVER_NAME = "codex-worker-mcp"
+
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 SETTINGS_FILE = PLUGIN_ROOT / "settings.json"
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
 SPEED_TIERS = {"standard": "default", "fast": "priority", "ultrafast": "ultrafast"}
 SANDBOXES = ("danger-full-access", "workspace-write", "read-only")
+SANDBOX_TYPE_MAP = {
+    "readOnly": "read-only",
+    "workspaceWrite": "workspace-write",
+    "dangerFullAccess": "danger-full-access",
+}
 
 TOOL_SINGLE = "codex_run_task"
 TOOL_BATCH = "codex_run_batch"
@@ -32,6 +42,8 @@ MAX_STORED_RUNS = 32
 
 STDOUT_LOCK = threading.Lock()
 STATE_LOCK = threading.Lock()
+APP_SERVER_LOCK = threading.Lock()
+APP_SERVER = None
 ACTIVE_SESSIONS = set()
 # Only completed runs count toward retention. Active identical submissions share a job.
 JOBS = {}
@@ -218,7 +230,7 @@ def find_codex_cli():
     cfg = home / "config.toml"
     if cfg.is_file():
         try:
-            m = re.search(r"CODEX_CLI_PATH\s*=\s*['\"]([^'\"]+codex\.exe)['\"]", cfg.read_text("utf-8-sig", errors="replace"), re.I)
+            m = re.search(r"CODEX_CLI_PATH\s*=\s*['\"]([^'\"]+)['\"]", cfg.read_text("utf-8-sig", errors="replace"), re.I)
             if m and Path(m[1]).is_file():
                 return m[1]
         except OSError:
@@ -257,12 +269,6 @@ def load_agent_profile(agent_name):
     return tomllib.loads(agent_file.read_text("utf-8-sig"))
 
 
-def banner_value(log, field):
-    header = re.search(r"(?ms)^OpenAI Codex [^\n]*\n-{4,}\r?\n(.*?)^-{4,}\r?$", log)
-    m = re.search(r"(?m)^" + re.escape(field) + r":[ \t]*([^\r\n]+)", header[1]) if header else None
-    return m[1].strip() if m else "未确认"
-
-
 def diagnostic(log):
     patterns = [
         ("文件系统只读", r"read-only file system|EROFS"),
@@ -271,9 +277,17 @@ def diagnostic(log):
         ("网络连接", r"connect|transport|dns|network|proxy|TLS"),
         ("启动路径", r"cannot find|not recognized|not found|不是内部|找不到"),
         ("配置或沙箱", r"sandbox|config|provisioning"),
-        ("会话不存在", r"no session|session.*not found|could not find session"),
+        ("会话不存在", r"no session|session.*not found|could not find session|thread.*not found"),
     ]
-    return next((label for label, pattern in patterns if re.search(pattern, log, re.I)), "未知")
+    return next((label for label, pattern in patterns if re.search(pattern, log or "", re.I)), "未知")
+
+
+def normalize_sandbox(value, fallback="未确认"):
+    if isinstance(value, str) and value in SANDBOXES:
+        return value
+    if isinstance(value, dict):
+        return SANDBOX_TYPE_MAP.get(value.get("type"), fallback)
+    return fallback
 
 
 def resolve_execution_config(agent_name, sandbox, model, effort, speed):
@@ -297,22 +311,407 @@ def resolve_execution_config(agent_name, sandbox, model, effort, speed):
     if eff_sandbox not in SANDBOXES:
         raise ValueError("sandbox 可选 " + ", ".join(SANDBOXES))
 
-    flags = []
     if eff_model is not None:
         if not isinstance(eff_model, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,99}", eff_model):
             raise ValueError("请使用实际模型 ID，例如 gpt-5-codex")
-        flags.extend(["--model", eff_model])
-    if eff_effort is not None:
-        if eff_effort not in EFFORTS:
-            raise ValueError("思考深度可选 " + ", ".join(EFFORTS))
-        flags.extend(["-c", "model_reasoning_effort=" + eff_effort])
-    if eff_speed is not None:
-        if not isinstance(eff_speed, str) or eff_speed not in SPEED_TIERS:
-            raise ValueError("速度可选 " + ", ".join(SPEED_TIERS))
-        flags.extend(["-c", "service_tier=" + SPEED_TIERS[eff_speed]])
+    if eff_effort is not None and eff_effort not in EFFORTS:
+        raise ValueError("思考深度可选 " + ", ".join(EFFORTS))
+    if eff_speed is not None and (not isinstance(eff_speed, str) or eff_speed not in SPEED_TIERS):
+        raise ValueError("速度可选 " + ", ".join(SPEED_TIERS))
 
+    exec_opts = {
+        "model": eff_model,
+        "effort": eff_effort,
+        "service_tier": SPEED_TIERS[eff_speed] if eff_speed is not None else None,
+    }
     dev_instructions = str(profile.get("developer_instructions") or "").strip()
-    return flags, eff_speed, eff_sandbox, dev_instructions
+    return exec_opts, eff_speed, eff_sandbox, dev_instructions
+
+
+class AppServerClient:
+    """Thread-safe resident codex app-server client with strict (threadId, turnId) routing."""
+
+    def __init__(self, cli_path, cwd=None):
+        self.cli = cli_path
+        self.cwd = str(cwd or PLUGIN_ROOT)
+        self.proc = None
+        self._next_id = 1
+        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._pending = {}
+        self._thread_queues = {}
+        self._early_events = {}
+        self._stderr_chunks = []
+        self._stderr_len = 0
+        self._closed = False
+
+    def is_alive(self):
+        return (
+            not self._closed
+            and self.proc is not None
+            and self.proc.poll() is None
+        )
+
+    def stderr_tail(self):
+        with self._lock:
+            return "".join(self._stderr_chunks)[-8000:]
+
+    def start(self, timeout=30):
+        self.proc = subprocess.Popen(
+            [self.cli, "app-server"],
+            cwd=self.cwd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=os.name == "posix",
+        )
+        threading.Thread(target=self._read_stdout, daemon=True).start()
+        threading.Thread(target=self._read_stderr, daemon=True).start()
+        try:
+            res = self.request(
+                "initialize",
+                {
+                    "clientInfo": {"title": "Codex Worker MCP", "name": SERVER_NAME, "version": VERSION},
+                    "capabilities": {
+                        "experimentalApi": False,
+                        "optOutNotificationMethods": [
+                            "item/agentMessage/delta",
+                            "item/reasoning/summaryTextDelta",
+                            "item/reasoning/summaryPartAdded",
+                            "item/reasoning/textDelta",
+                        ],
+                    },
+                },
+                timeout=timeout,
+            )
+            self.notify("initialized", {})
+            return res
+        except Exception:
+            self.close()
+            raise
+
+    def _read_stderr(self):
+        if not self.proc or not self.proc.stderr:
+            return
+        for raw in self.proc.stderr:
+            text = raw.decode("utf-8", "replace")
+            with self._lock:
+                self._stderr_chunks.append(text)
+                self._stderr_len += len(text)
+                while self._stderr_len > 16000 and len(self._stderr_chunks) > 1:
+                    self._stderr_len -= len(self._stderr_chunks.pop(0))
+
+    def _read_stdout(self):
+        if not self.proc or not self.proc.stdout:
+            return
+        for raw in self.proc.stdout:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(msg, dict):
+                self._dispatch_incoming(msg)
+        with self._lock:
+            self._closed = True
+            for q in self._pending.values():
+                q.put({"error": {"code": -32000, "message": "codex app-server 连接已断开"}})
+            self._pending.clear()
+            for q in self._thread_queues.values():
+                q.put({"method": "__eof__", "params": {}})
+
+    def _dispatch_incoming(self, msg):
+        if "id" in msg and "method" in msg:
+            try:
+                self._send({"id": msg["id"], "error": {"code": -32601, "message": f"Unsupported: {msg['method']}"}})
+            except Exception:
+                pass
+            return
+        if "id" in msg:
+            with self._lock:
+                q = self._pending.pop(msg["id"], None)
+            if q is not None:
+                q.put(msg)
+            return
+        params = msg.get("params")
+        if not isinstance(params, dict):
+            return
+        tid = params.get("threadId") or (params.get("thread") or {}).get("id")
+        if not tid:
+            return
+        with self._lock:
+            q = self._thread_queues.get(tid)
+            if q is not None:
+                q.put(msg)
+            else:
+                buf = self._early_events.setdefault(tid, [])
+                if len(buf) < 256:
+                    buf.append(msg)
+
+    def _register_thread(self, tid):
+        with self._lock:
+            q = self._thread_queues.get(tid)
+            if q is None:
+                q = queue.Queue()
+                self._thread_queues[tid] = q
+            for ev in self._early_events.pop(tid, []):
+                q.put(ev)
+            return q
+
+    def _unregister_thread(self, tid):
+        if not tid:
+            return
+        with self._lock:
+            self._thread_queues.pop(tid, None)
+            self._early_events.pop(tid, None)
+
+    def _send(self, obj):
+        payload = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8", "backslashreplace")
+        with self._write_lock:
+            if not self.proc or not self.proc.stdin or self._closed:
+                raise RuntimeError("codex app-server 连接已断开")
+            try:
+                self.proc.stdin.write(payload)
+                self.proc.stdin.flush()
+            except OSError as exc:
+                raise RuntimeError(f"codex app-server 写入失败：{exc}") from exc
+
+    def request(self, method, params, timeout=60):
+        q = queue.Queue()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("codex app-server 连接已断开")
+            rid = self._next_id
+            self._next_id += 1
+            self._pending[rid] = q
+        try:
+            self._send({"id": rid, "method": method, "params": params})
+        except Exception:
+            with self._lock:
+                self._pending.pop(rid, None)
+            raise
+        try:
+            msg = q.get(timeout=timeout)
+        except queue.Empty:
+            with self._lock:
+                self._pending.pop(rid, None)
+            raise TimeoutError(f"codex app-server {method} 超时")
+        if "error" in msg:
+            err = msg["error"]
+            detail = err.get("message") if isinstance(err, dict) else str(err)
+            raise RuntimeError(f"codex app-server {method} 失败：{detail}")
+        return msg.get("result", {})
+
+    def notify(self, method, params=None):
+        self._send({"method": method, "params": params or {}})
+
+    def interrupt(self, thread_id, turn_id, timeout=10):
+        return self.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=timeout)
+
+    def run_turn(
+        self,
+        *,
+        cwd,
+        prompt,
+        model=None,
+        effort=None,
+        service_tier=None,
+        sandbox="workspace-write",
+        developer_instructions=None,
+        thread_id=None,
+        deadline=None,
+        on_turn_started=None,
+    ):
+        started = time.monotonic()
+        eff_deadline = deadline if deadline is not None else (started + 300)
+        rem = eff_deadline - time.monotonic()
+        if rem <= 1:
+            raise ValueError("超出共享请求截止时间，未启动 Codex")
+
+        config_override = {}
+        if effort:
+            config_override["model_reasoning_effort"] = effort
+        if service_tier:
+            config_override["service_tier"] = service_tier
+
+        tid = thread_id
+        q = None
+        dispatched = False
+        try:
+            if thread_id:
+                q = self._register_thread(thread_id)
+                th = self.request(
+                    "thread/resume",
+                    {
+                        "threadId": thread_id,
+                        "cwd": str(cwd),
+                        "model": model,
+                        "approvalPolicy": "never",
+                        "sandbox": sandbox,
+                        "serviceTier": service_tier,
+                        "developerInstructions": developer_instructions or None,
+                        "config": config_override or None,
+                    },
+                    timeout=min(60, max(1, eff_deadline - time.monotonic())),
+                )
+            else:
+                th = self.request(
+                    "thread/start",
+                    {
+                        "cwd": str(cwd),
+                        "model": model,
+                        "approvalPolicy": "never",
+                        "sandbox": sandbox,
+                        "serviceTier": service_tier,
+                        "developerInstructions": developer_instructions or None,
+                        "ephemeral": False,
+                        "config": config_override or None,
+                    },
+                    timeout=min(60, max(1, eff_deadline - time.monotonic())),
+                )
+                tid = (th.get("thread") or {}).get("id") or th.get("threadId")
+                q = self._register_thread(tid)
+
+            tid = (th.get("thread") or {}).get("id") or th.get("threadId") or tid
+            rem = eff_deadline - time.monotonic()
+            if rem <= 1:
+                raise ValueError("超出共享请求截止时间，未启动 Codex")
+
+            turn_params = {
+                "threadId": tid,
+                "input": [{"type": "text", "text": prompt, "text_elements": []}],
+            }
+            if model:
+                turn_params["model"] = model
+            if effort:
+                turn_params["effort"] = effort
+            if service_tier:
+                turn_params["serviceTier"] = service_tier
+
+            turn_started_at = time.monotonic()
+            dispatched = True
+            turn_res = self.request("turn/start", turn_params, timeout=min(60, max(1, rem)))
+            turn_id = (turn_res.get("turn") or {}).get("id") or turn_res.get("turnId")
+            if on_turn_started:
+                on_turn_started(tid, turn_id)
+
+            last_msg = ""
+            turn_status = None
+            turn_error = None
+            timed_out = False
+            foreign_events = 0
+
+            while True:
+                rem = eff_deadline - time.monotonic()
+                if rem <= 0:
+                    timed_out = True
+                    try:
+                        self.interrupt(tid, turn_id, timeout=5)
+                    except Exception:
+                        pass
+                    grace = time.monotonic() + 5
+                    while time.monotonic() < grace:
+                        try:
+                            ev = q.get(timeout=max(0.05, grace - time.monotonic()))
+                        except queue.Empty:
+                            break
+                        if ev.get("method") == "turn/completed":
+                            ev_turn = (ev.get("params") or {}).get("turn") or {}
+                            if not turn_id or ev_turn.get("id") == turn_id:
+                                turn_status = ev_turn.get("status")
+                                break
+                    break
+                try:
+                    ev = q.get(timeout=min(0.5, rem))
+                except queue.Empty:
+                    continue
+                method = ev.get("method", "")
+                if method == "__eof__":
+                    turn_status = "disconnected"
+                    turn_error = "codex app-server 连接中断（任务已发出，不自动重跑）"
+                    break
+                ev_params = ev.get("params") or {}
+                ev_tid = ev_params.get("threadId")
+                if ev_tid and ev_tid != tid:
+                    foreign_events += 1
+                    continue
+                if method == "item/completed":
+                    ev_turn_id = ev_params.get("turnId")
+                    if ev_turn_id and turn_id and ev_turn_id != turn_id:
+                        foreign_events += 1
+                        continue
+                    item = ev_params.get("item") or {}
+                    if item.get("type") == "agentMessage":
+                        text = item.get("text")
+                        if not text and isinstance(item.get("content"), list):
+                            text = "".join(c.get("text", "") for c in item["content"] if isinstance(c, dict))
+                        if text:
+                            last_msg = text
+                elif method == "turn/completed":
+                    ev_turn = ev_params.get("turn") or {}
+                    if not turn_id or ev_turn.get("id") == turn_id:
+                        turn_status = ev_turn.get("status")
+                        turn_error = ev_turn.get("error")
+                        break
+
+            return {
+                "thread_id": tid,
+                "turn_id": turn_id,
+                "model": th.get("model") or model or "未确认",
+                "reasoning_effort": th.get("reasoningEffort") or effort or "未确认",
+                "sandbox": normalize_sandbox(th.get("sandbox"), sandbox),
+                "cli_service_tier": th.get("serviceTier") or service_tier or "未确认",
+                "status": "timeout" if timed_out else (turn_status or "unknown"),
+                "error": turn_error,
+                "reply": last_msg.strip(),
+                "dispatched": dispatched,
+                "foreign_events": foreign_events,
+                "startup_ms": round((turn_started_at - started) * 1000),
+                "codex_ms": round((time.monotonic() - turn_started_at) * 1000),
+            }
+        finally:
+            self._unregister_thread(tid)
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+        if self.proc:
+            try:
+                if self.proc.stdin:
+                    self.proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                self.proc.wait(timeout=3)
+            except Exception:
+                kill_process_tree(self.proc)
+
+
+def get_app_server(cli, cwd, timeout=30):
+    global APP_SERVER
+    with APP_SERVER_LOCK:
+        if APP_SERVER is not None and APP_SERVER.is_alive():
+            return APP_SERVER
+        if APP_SERVER is not None:
+            APP_SERVER.close()
+            APP_SERVER = None
+        client = AppServerClient(cli, cwd=cwd)
+        client.start(timeout=timeout)
+        APP_SERVER = client
+        return client
+
+
+def close_app_server():
+    global APP_SERVER
+    with APP_SERVER_LOCK:
+        if APP_SERVER is not None:
+            APP_SERVER.close()
+            APP_SERVER = None
+
+
+atexit.register(close_app_server)
 
 
 def _parse_git_porcelain_z(raw_bytes):
@@ -376,11 +775,8 @@ def run_verify_cmd(ws, verify_cmd, remaining_seconds):
     return ("verified" if rc == 0 else "verify_failed"), rc, "\n".join(raw.decode("utf-8", "replace").splitlines()[-25:])[-1200:]
 
 
-def build_prompt(dev_instructions, task, files_hint):
-    parts = []
-    if dev_instructions:
-        parts.append(dev_instructions)
-    parts.append("先读相关片段，独立查询合并执行，按缺口补读。遵守全部验收条件。无法完成时以 [BLOCKED] 开头说明。")
+def build_prompt(task, files_hint):
+    parts = ["先读相关片段，独立查询合并执行，按缺口补读。遵守全部验收条件。无法完成时以 [BLOCKED] 开头说明。"]
     if files_hint:
         parts.append("优先查看/负责路径：" + ", ".join(files_hint))
     parts.append(task.strip())
@@ -411,7 +807,7 @@ def run_task(
 ):
     started = time.monotonic()
     receipt = {
-        "executor": "Codex CLI",
+        "executor": "Codex app-server",
         "agent": agent,
         "status": "failed",
         "verification_status": "unverified",
@@ -452,7 +848,7 @@ def run_task(
                 raise ValueError("session_id 格式无效")
             session_id = session_id.strip()
 
-        flags, eff_speed, eff_sandbox, dev_instructions = resolve_execution_config(
+        exec_opts, eff_speed, eff_sandbox, dev_instructions = resolve_execution_config(
             agent, sandbox, model, reasoning_effort, speed
         )
         receipt["sandbox"] = eff_sandbox
@@ -469,106 +865,74 @@ def run_task(
         if not cli:
             raise ValueError("找不到本机 Codex CLI（codex / codex.exe / codex.cmd）")
 
-        prompt = build_prompt(dev_instructions, task, files_hint)
-
+        prompt = build_prompt(task, files_hint)
         delegated_checks = list(dict.fromkeys(c for c in (verify_cmd, batch_verify) if c))
         if delegated_checks:
             prompt += "\n以下验收由编排器自动执行一次，勿重复运行：" + " / ".join(delegated_checks)
-        with tempfile.TemporaryDirectory() as tmp:
-            last_file = Path(tmp) / "last.txt"
-            if session_id:
-                sb_flags = (
-                    ["--dangerously-bypass-approvals-and-sandbox"]
-                    if eff_sandbox == "danger-full-access"
-                    else ["-c", f"sandbox_mode={eff_sandbox}"]
-                )
-                cmd = [
-                    cli, "exec", "resume", *flags, *sb_flags,
-                    "--skip-git-repo-check",
-                    "-o", str(last_file),
-                    session_id,
-                    "-",
-                ]
-                receipt["resumed"] = True
-            else:
-                sb_flags = (
-                    ["--dangerously-bypass-approvals-and-sandbox"]
-                    if eff_sandbox == "danger-full-access"
-                    else ["--sandbox", eff_sandbox]
-                )
-                cmd = [
-                    cli, "exec", *flags, *sb_flags,
-                    "-C", str(ws),
-                    "--skip-git-repo-check",
-                    "--color", "never",
-                    "-o", str(last_file),
-                    "-",
-                ]
 
-            rem_for_codex = eff_deadline - time.monotonic()
-            if rem_for_codex <= 1:
-                raise ValueError("超出共享请求截止时间，未启动 Codex")
+        rem_for_codex = eff_deadline - time.monotonic()
+        if rem_for_codex <= 1:
+            raise ValueError("超出共享请求截止时间，未启动 Codex")
 
-            with tempfile.TemporaryFile() as stderr_file, tempfile.TemporaryFile() as prompt_file:
-                prompt_file.write(prompt.encode("utf-8"))
-                prompt_file.seek(0)
-                proc = subprocess.Popen(
-                    cmd, cwd=ws, stdin=prompt_file, stdout=subprocess.DEVNULL, stderr=stderr_file,
-                    start_new_session=os.name == "posix",
-                )
-                spawned = time.monotonic()
-                receipt["startup_ms"] = round((spawned - started) * 1000)
-                try:
-                    proc.wait(timeout=rem_for_codex)
-                except subprocess.TimeoutExpired:
-                    kill_process_tree(proc)
-                    stderr_file.seek(0)
-                    log = stderr_file.read(8000).decode("utf-8", "replace")
-                    receipt["model"] = banner_value(log, "model")
-                    receipt["reasoning_effort"] = banner_value(log, "reasoning effort")
-                    receipt["cli_service_tier"] = banner_value(log, "service tier")
-                    raise ValueError("Codex 超出共享请求截止时间，已尝试终止任务进程")
-                finally:
-                    receipt["codex_ms"] = round((time.monotonic() - spawned) * 1000)
+        srv = get_app_server(cli, ws, timeout=min(30, rem_for_codex))
+        if session_id:
+            receipt["resumed"] = True
 
-                stderr_file.seek(0)
-                log = stderr_file.read(8000).decode("utf-8", "replace")
-                receipt["model"] = banner_value(log, "model")
-                receipt["reasoning_effort"] = banner_value(log, "reasoning effort")
-                receipt["cli_service_tier"] = banner_value(log, "service tier")
-                sid = banner_value(log, "session id")
-                if sid != "未确认":
-                    receipt["session_id"] = sid
-                receipt["cli_exit_code"] = proc.returncode
-                if proc.returncode:
-                    receipt["diagnostic"] = diagnostic(log)
-                    raise ValueError(f"Codex 执行失败（退出码 {proc.returncode}，可能原因 {receipt['diagnostic']}）")
+        turn_res = srv.run_turn(
+            cwd=ws,
+            prompt=prompt,
+            model=exec_opts["model"],
+            effort=exec_opts["effort"],
+            service_tier=exec_opts["service_tier"],
+            sandbox=eff_sandbox,
+            developer_instructions=dev_instructions,
+            thread_id=session_id,
+            deadline=eff_deadline,
+        )
+        receipt["startup_ms"] = turn_res["startup_ms"]
+        receipt["codex_ms"] = turn_res["codex_ms"]
+        receipt["model"] = turn_res["model"]
+        receipt["reasoning_effort"] = turn_res["reasoning_effort"]
+        receipt["sandbox"] = turn_res["sandbox"]
+        receipt["cli_service_tier"] = turn_res["cli_service_tier"]
+        if turn_res.get("thread_id"):
+            receipt["session_id"] = turn_res["thread_id"]
 
-            if not last_file.is_file():
-                raise ValueError("Codex 未生成最终回复文件")
+        t_status = turn_res["status"]
+        if t_status == "timeout":
+            raise ValueError("Codex 超出共享请求截止时间，已请求中断当前任务")
+        if t_status == "disconnected":
+            diag_src = f"{turn_res.get('error') or ''}\n{srv.stderr_tail()}"
+            receipt["diagnostic"] = diagnostic(diag_src)
+            raise ValueError(str(turn_res.get("error") or "codex app-server 连接中断（任务已发出，不自动重跑）"))
+        if t_status != "completed":
+            err_detail = turn_res.get("error")
+            err_msg = err_detail.get("message") if isinstance(err_detail, dict) else (str(err_detail) if err_detail else t_status)
+            receipt["diagnostic"] = diagnostic(f"{err_msg}\n{srv.stderr_tail()}")
+            raise ValueError(f"Codex 执行失败（状态 {t_status}，可能原因 {receipt['diagnostic']}）：{err_msg}")
 
-            raw_reply = last_file.read_text(encoding="utf-8", errors="replace").strip()
-            if not raw_reply:
-                raise ValueError("Codex 返回空回复，视为执行失败")
+        raw_reply = turn_res.get("reply", "").strip()
+        if not raw_reply:
+            raise ValueError("Codex 返回空回复，视为执行失败")
 
-            receipt["full_summary"] = raw_reply
-            receipt["status"] = "blocked" if raw_reply.startswith("[BLOCKED]") else "completed"
+        receipt["full_summary"] = raw_reply
+        receipt["status"] = "blocked" if raw_reply.startswith("[BLOCKED]") else "completed"
 
-            if verify_cmd and receipt["status"] == "completed":
-                rem_for_verify = eff_deadline - time.monotonic()
-                verify_start = time.monotonic()
-                v_status, v_code, v_out = run_verify_cmd(ws, verify_cmd, rem_for_verify)
-                receipt["verify_ms"] = round((time.monotonic() - verify_start) * 1000)
-                receipt["verification_status"] = v_status
-                receipt["verify_exit_code"] = v_code
-                if v_out:
-                    receipt["verify_output"] = v_out
-                if v_status == "verify_failed":
-                    receipt["status"] = "failed"
-                    receipt["error"] = f"verify_cmd 验收失败（退出码 {v_code}）"
+        if verify_cmd and receipt["status"] == "completed":
+            rem_for_verify = eff_deadline - time.monotonic()
+            verify_start = time.monotonic()
+            v_status, v_code, v_out = run_verify_cmd(ws, verify_cmd, rem_for_verify)
+            receipt["verify_ms"] = round((time.monotonic() - verify_start) * 1000)
+            receipt["verification_status"] = v_status
+            receipt["verify_exit_code"] = v_code
+            if v_out:
+                receipt["verify_output"] = v_out
+            if v_status == "verify_failed":
+                receipt["status"] = "failed"
+                receipt["error"] = f"verify_cmd 验收失败（退出码 {v_code}）"
 
-            if include_git:
-                receipt.update(observe_git(ws, eff_deadline))
+        if include_git:
+            receipt.update(observe_git(ws, eff_deadline))
     except Exception as exc:
         receipt["status"] = "failed"
         receipt["error"] = str(exc)
@@ -657,7 +1021,7 @@ def run_batch(workspace, tasks, max_concurrency=None, timeout_seconds=480, verif
     overall = "failed" if failed == len(results) else ("partial" if (failed or blocked) else "completed")
 
     batch_receipt = {
-        "executor": "Codex CLI (batch)",
+        "executor": "Codex app-server (batch)",
         "status": overall,
         "workspace": str(ws),
         "total": len(results),
@@ -778,7 +1142,7 @@ def dispatch(method, params):
         return {
             "protocolVersion": requested if requested in versions else versions[0],
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "codex-worker-mcp", "version": "1.7.0"},
+            "serverInfo": {"name": SERVER_NAME, "version": VERSION},
         }
     if method == "ping":
         return {}
@@ -862,28 +1226,31 @@ def _handle_message(msg):
 
 def main():
     active = []
-    for line in sys.stdin.buffer:
-        if not line.strip():
-            continue
-        try:
-            msg = json.loads(line)
-        except (ValueError, RecursionError) as exc:
-            _write_response(None, {"error": {"code": -32700, "message": str(exc)}})
-            continue
-        if not isinstance(msg, dict) or not isinstance(msg.get("method"), str):
-            _write_response(None, {"error": {"code": -32600, "message": "Invalid Request"}})
-            continue
-        if "id" not in msg:
-            continue
-        if msg.get("method") == "tools/call":
-            t = threading.Thread(target=_handle_message, args=(msg,), daemon=False)
-            t.start()
-            active = [thread for thread in active if thread.is_alive()]
-            active.append(t)
-        else:
-            _handle_message(msg)
-    for thread in active:
-        thread.join()
+    try:
+        for line in sys.stdin.buffer:
+            if not line.strip():
+                continue
+            try:
+                msg = json.loads(line)
+            except (ValueError, RecursionError) as exc:
+                _write_response(None, {"error": {"code": -32700, "message": str(exc)}})
+                continue
+            if not isinstance(msg, dict) or not isinstance(msg.get("method"), str):
+                _write_response(None, {"error": {"code": -32600, "message": "Invalid Request"}})
+                continue
+            if "id" not in msg:
+                continue
+            if msg.get("method") == "tools/call":
+                t = threading.Thread(target=_handle_message, args=(msg,), daemon=False)
+                t.start()
+                active = [thread for thread in active if thread.is_alive()]
+                active.append(t)
+            else:
+                _handle_message(msg)
+        for thread in active:
+            thread.join()
+    finally:
+        close_app_server()
 
 
 if __name__ == "__main__":
