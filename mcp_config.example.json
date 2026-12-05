@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "codex-worker-mcp": {
+      "command": "python",
+      "args": [
+        "-B",
+        "/path/to/.gemini/config/plugins/codex-worker-mcp/server/codex_worker_mcp.py"
+      ],
+      "timeoutSeconds": 600
+    }
+  }
+}

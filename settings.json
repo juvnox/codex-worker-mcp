@@ -1,0 +1,6 @@
+{
+  "defaults_from": "worker",
+  "model": null,
+  "reasoning_effort": null,
+  "speed": null
+}
