@@ -137,7 +137,8 @@ EOF
 
 参数优先级：**单次调用传参 > `settings.json` > 本机 `$CODEX_HOME/agents/<agent>.toml` > Codex CLI 默认值**。
 
-- `sandbox` 默认读取角色配置的 `sandbox_mode`，未配置时默认为 `danger-full-access`；也可单次覆盖为 `workspace-write` 或 `read-only`。
+- `sandbox` 默认读取角色配置的 `sandbox_mode`，未配置时默认为 `workspace-write`，无效值会报错；也可单次覆盖为 `workspace-write` 或 `read-only`。仅在可信任务中显式启用 `danger-full-access`。
+- 单项与批次的 `verify_cmd` 都由服务端直接在宿主机执行，不受 Codex 沙箱限制。只传入可信命令。
 - 找不到默认角色文件 `worker.toml` 时会自动回退为空配置；指定其他自定义 `agent` 名称时要求对应 `.toml` 存在。
 - **可选进阶配置（三套角色模板）**：仓库内置了三套开箱即用的脱敏角色模板（`examples/agents/`），复制全部 `.toml` 到 `~/.codex/agents/` 并按需填写 `model` 即可按职责分流：
   - `worker.toml`：常规实现、修复与精简验证（默认角色，返回 ≤15 行摘要）。
@@ -215,7 +216,7 @@ EOF
   - `codex_ms`：Codex CLI 进程运行耗时（单任务详情）。
   - `verify_ms`：服务端执行 `verify_cmd` 的耗时（单任务详情 / 批次共享验收）。
   - `elapsed_ms`：单个子任务含验收的总耗时（不含宿主排队）。
-- **并发与超限**：实际吞吐受本机资源与上游模型配额限制；超时后服务端会强制终止整个子进程树（Windows 使用 `taskkill /F /T`）。
+- **并发与超限**：实际吞吐受本机资源与上游模型配额限制；超时后服务端尝试终止任务进程（Windows 使用 `taskkill /F /T`，POSIX 终止独立进程组，脱离该组的进程除外）。
 
 ---
 

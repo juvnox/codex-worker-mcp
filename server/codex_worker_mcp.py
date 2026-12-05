@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -226,7 +227,7 @@ def find_codex_cli():
 
 
 def kill_process_tree(proc):
-    if proc.poll() is not None:
+    if os.name == "nt" and proc.poll() is not None:
         return
     try:
         if os.name == "nt":
@@ -235,7 +236,10 @@ def kill_process_tree(proc):
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
             )
         else:
-            proc.kill()
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         proc.wait(timeout=5)
     except Exception:
         pass
@@ -261,6 +265,7 @@ def banner_value(log, field):
 
 def diagnostic(log):
     patterns = [
+        ("文件系统只读", r"read-only file system|EROFS"),
         ("账户或额度", r"unauthorized|quota|usage limit|429 too many|please log in"),
         ("Windows 权限", r"access is denied|permission denied|os error 5|EPERM|EACCES|拒绝访问"),
         ("网络连接", r"connect|transport|dns|network|proxy|TLS"),
@@ -287,8 +292,8 @@ def resolve_execution_config(agent_name, sandbox, model, effort, speed):
         tier = profile.get("service_tier")
         eff_speed = {"default": "standard", "priority": "fast"}.get(tier, tier)
 
-    prof_sb = profile.get("sandbox_mode")
-    eff_sandbox = sandbox if sandbox is not None else (prof_sb if prof_sb in SANDBOXES else "danger-full-access")
+    prof_sb = profile.get("sandbox_mode", "workspace-write")
+    eff_sandbox = sandbox if sandbox is not None else prof_sb
     if eff_sandbox not in SANDBOXES:
         raise ValueError("sandbox 可选 " + ", ".join(SANDBOXES))
 
@@ -330,7 +335,8 @@ def _parse_git_porcelain_z(raw_bytes):
 def capture(cmd, ws, seconds, *, tail=False, limit=65536, stderr=subprocess.DEVNULL):
     # Waiting on a process handle is bounded even when a grandchild inherits stdout.
     with tempfile.TemporaryFile() as out:
-        proc = subprocess.Popen(cmd, cwd=ws, stdin=subprocess.DEVNULL, stdout=out, stderr=stderr)
+        proc = subprocess.Popen(cmd, cwd=ws, stdin=subprocess.DEVNULL, stdout=out, stderr=stderr,
+                                start_new_session=os.name == "posix")
         try:
             proc.wait(timeout=seconds)
         except subprocess.TimeoutExpired:
@@ -508,6 +514,7 @@ def run_task(
                 prompt_file.seek(0)
                 proc = subprocess.Popen(
                     cmd, cwd=ws, stdin=prompt_file, stdout=subprocess.DEVNULL, stderr=stderr_file,
+                    start_new_session=os.name == "posix",
                 )
                 spawned = time.monotonic()
                 receipt["startup_ms"] = round((spawned - started) * 1000)
@@ -520,7 +527,7 @@ def run_task(
                     receipt["model"] = banner_value(log, "model")
                     receipt["reasoning_effort"] = banner_value(log, "reasoning effort")
                     receipt["cli_service_tier"] = banner_value(log, "service tier")
-                    raise ValueError("Codex 超出共享请求截止时间，已终止子进程树")
+                    raise ValueError("Codex 超出共享请求截止时间，已尝试终止任务进程")
                 finally:
                     receipt["codex_ms"] = round((time.monotonic() - spawned) * 1000)
 
@@ -535,7 +542,7 @@ def run_task(
                 receipt["cli_exit_code"] = proc.returncode
                 if proc.returncode:
                     receipt["diagnostic"] = diagnostic(log)
-                    raise ValueError("Codex 执行失败，请核对登录、额度、网络或会话 ID")
+                    raise ValueError(f"Codex 执行失败（退出码 {proc.returncode}，可能原因 {receipt['diagnostic']}）")
 
             if not last_file.is_file():
                 raise ValueError("Codex 未生成最终回复文件")
@@ -833,7 +840,7 @@ def dispatch(method, params):
 
 def _write_response(rid, response):
     out = {"jsonrpc": "2.0", "id": rid, **response}
-    payload = (json.dumps(out, ensure_ascii=False) + "\n").encode("utf-8")
+    payload = (json.dumps(out, ensure_ascii=False) + "\n").encode("utf-8", "backslashreplace")
     with STDOUT_LOCK:
         sys.stdout.buffer.write(payload)
         sys.stdout.buffer.flush()
@@ -860,8 +867,11 @@ def main():
             continue
         try:
             msg = json.loads(line)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             _write_response(None, {"error": {"code": -32700, "message": str(exc)}})
+            continue
+        if not isinstance(msg, dict) or not isinstance(msg.get("method"), str):
+            _write_response(None, {"error": {"code": -32600, "message": "Invalid Request"}})
             continue
         if "id" not in msg:
             continue
