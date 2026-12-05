@@ -17,7 +17,7 @@ import time
 import tomllib
 import uuid
 
-VERSION = "2.0.2"
+VERSION = "2.0.3"
 SERVER_NAME = "codex-worker-mcp"
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
