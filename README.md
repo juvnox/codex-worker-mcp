@@ -140,15 +140,17 @@ EOF
 - `sandbox` 默认读取角色配置的 `sandbox_mode`，未配置时默认为 `workspace-write`，无效值会报错；也可单次覆盖为 `workspace-write` 或 `read-only`。仅在可信任务中显式启用 `danger-full-access`。
 - 单项与批次的 `verify_cmd` 都由服务端直接在宿主机执行，不受 Codex 沙箱限制。只传入可信命令。
 - 找不到默认角色文件 `worker.toml` 时会自动回退为空配置；指定其他自定义 `agent` 名称时要求对应 `.toml` 存在。
-- **作者自用推荐配置（最佳实践）**：`settings.json` 保持 `defaults_from: "worker"` 且其余项全留 `null`，把模型、思考深度、速度和权限按职责拆到 `~/.codex/agents/` 下的三套角色模板（仓库 `examples/agents/` 已内置脱敏版，复制后按你账号可用模型填上 `model` 即可）：
+- **作者自用推荐配置（实测最佳组合）**：
+  - **Antigravity 主会话（大脑 / 编排与小改直办）**：**Gemini 4 Neon (Medium)**
+  - **插件 `settings.json`**：保持 `defaults_from: "worker"` 且 `model` / `reasoning_effort` / `speed` 全留 `null`，全部交给本机 `~/.codex/agents/` 下的三套角色配置按职责切换：
 
-| 角色 (`agent`) | 适用场景 | 模型选型建议 | 思考深度 (`model_reasoning_effort`) | 速度档 (`service_tier`) | 沙箱 (`sandbox_mode`) | 输出与执行约束 |
+| 角色 (`agent`) | 适用场景 | 作者实测模型 | 思考深度 (`model_reasoning_effort`) | 速度档 (`service_tier`) | 沙箱 (`sandbox_mode`) | 输出与执行约束 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `worker`（默认） | 编码实现、缺陷修复、定向验证 | 主力编码/推理模型 | `medium` | `priority` | 默认 `workspace-write`（Windows 可信项目若遇构建权限拦截可设为 `danger-full-access`） | 只跑改动直接相关验证；返回 ≤15 行摘要 |
-| `explorer` | 只读代码库调研、查官方文档 | 快速轻量模型 | `low` | `priority` | `read-only` | 沿调用链按需读、证据足够即停；返回 ≤20 行结论与位置 |
-| `reviewer` | 无会话历史的独立只读评审 | 主力推理模型 | `medium` | `priority` | `read-only` | 报告前先沿调用链自证伪；只报问题，不复述正常项 |
+| `worker`（默认） | 编码实现、缺陷修复、定向验证 | `gpt-6.2-sol` | `medium` | `priority` | 默认 `workspace-write`（Windows 可信项目若遇构建权限拦截可设为 `danger-full-access`） | 只跑改动直接相关验证；返回 ≤15 行摘要 |
+| `explorer` | 只读代码库调研、查官方文档 | `gpt-6-luna` | `low` | `priority` | `read-only` | 沿调用链按需读、证据足够即停；返回 ≤20 行结论与位置 |
+| `reviewer` | 无会话历史的独立只读评审 | `gpt-6.2-sol` | `medium` | `priority` | `read-only` | 报告前先沿调用链自证伪；只报问题，不复述正常项 |
 
-> 搭配思路：`explorer` 走“轻量模型 + `low` + `read-only`”换极速低成本查证；`worker` / `reviewer` 走“主力模型 + `medium` + `priority`”平衡质量与并发吞吐；`settings.json` 全部留空即可随角色自动切换。
+> 说明：上面是作者本机实测压测使用的具体模型组合；如果你账号当前可用的模型 ID 不同，复制到 `~/.codex/agents/` 后直接替换成自己本机 Codex CLI / Antigravity 支持的模型即可（`examples/agents/` 模板中 `model` 默认已注释）。
 
 ---
 
