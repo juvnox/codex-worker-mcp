@@ -254,9 +254,11 @@ python -m unittest discover -s tests -v
 
 ---
 
-## 社区
+## 社区与致谢
 
 感谢 [LINUX DO](https://linux.do) 社区的交流与支持，欢迎在社区与仓库 Issue 中反馈使用体验与改进建议。
+
+- 特别感谢 [Enze](https://linux.do/u/enze) 指出 `codex exec` 的风控与 UA 兼容性问题，并推荐参考官方 `openai/codex-plugin-cc` 切换至 `codex app-server` 架构（已于 `v2.0.0` 完整落地）。
 
 ---
 
