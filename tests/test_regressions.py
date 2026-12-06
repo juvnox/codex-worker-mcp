@@ -184,3 +184,124 @@ class Regressions(unittest.TestCase):
             self.assertIn("不自动重跑", r["summary"])
             get_srv.assert_called_once()
             self.assertEqual(len(srv.turn_starts), 1)
+
+    def test_summarize_action_strips_args_and_file_contents(self):
+        cmd1 = cw.summarize_action({"type": "commandExecution", "command": "git status --secret=12345"})
+        self.assertEqual(cmd1, "运行命令: git")
+        self.assertNotIn("12345", cmd1)
+        cmd2 = cw.summarize_action({"type": "commandExecution", "command": ["powershell", "-Command", "rg SECRET_TOKEN src/"]})
+        self.assertEqual(cmd2, "运行命令: rg")
+        self.assertNotIn("SECRET_TOKEN", cmd2)
+        cmd3 = cw.summarize_action({"type": "commandExecution", "command": ["powershell", "-Command", "$tok = 'MY_SECRET_VAL'; pytest -q"]})
+        self.assertEqual(cmd3, "运行命令: pytest")
+        self.assertNotIn("MY_SECRET_VAL", cmd3)
+        cmd4 = cw.summarize_action({"type": "commandExecution", "command": "API_KEY=sk-secret999 python -c 'print(1)'"})
+        self.assertEqual(cmd4, "运行命令: python")
+        self.assertNotIn("sk-secret999", cmd4)
+        cmd5 = cw.summarize_action({"type": "commandExecution", "command": ["sh", "-c", "TOKEN=topsecret123; echo hi"]})
+        self.assertEqual(cmd5, "运行命令: echo")
+        self.assertNotIn("topsecret123", cmd5)
+        cmd6 = cw.summarize_action({"type": "commandExecution", "command": 'API_KEY="my secret value" pytest -q'})
+        self.assertEqual(cmd6, "运行命令: pytest")
+        self.assertNotIn("secret", cmd6)
+        self.assertNotIn("value", cmd6)
+        cmd7 = cw.summarize_action({"type": "commandExecution", "command": ["sh", "-c", 'FOO="hello secret"; rg needle']})
+        self.assertEqual(cmd7, "运行命令: rg")
+        self.assertNotIn("secret", cmd7)
+        cmd8 = cw.summarize_action({"type": "commandExecution", "command": 'FOO="unclosed secret pytest'})
+        self.assertEqual(cmd8, "运行终端命令")
+        self.assertNotIn("secret", cmd8)
+        fc = cw.summarize_action({"type": "fileChange", "changes": [{"path": "src/components/App.vue", "diff": "SECRET_BODY"}, {"path": "src/main.ts"}]})
+        self.assertEqual(fc, "修改文件: App.vue 等 2 处")
+        self.assertNotIn("SECRET_BODY", fc)
+        long_name = "a" * 120 + ".tsx"
+        fc_long = cw.summarize_action({"type": "fileChange", "changes": [{"path": f"src/{long_name}"}]})
+        self.assertLessEqual(len(fc_long), cw.MAX_ACTION_CHARS)
+        self.assertIn("…", fc_long)
+
+    def test_unconfirmed_model_is_not_backfilled_after_turn_ends(self):
+        srv = FakeAppServer()
+        orig_req = srv.request
+
+        def req_no_model(method, params, timeout=60):
+            res = orig_req(method, params, timeout=timeout)
+            if method == "thread/start":
+                res.pop("model", None)
+                res.pop("reasoningEffort", None)
+                res.pop("serviceTier", None)
+            return res
+
+        srv.request = req_no_model
+        orig_run_turn = srv.run_turn
+
+        def run_and_finish(**kw):
+            def _finish(tid, turn_id):
+                srv._dispatch_incoming({"method": "item/completed", "params": {"threadId": tid, "turnId": turn_id, "item": {"type": "agentMessage", "text": "done"}}})
+                srv._dispatch_incoming({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed"}}})
+            return orig_run_turn(**kw, on_turn_started=_finish)
+
+        srv.run_turn = run_and_finish
+        with patch.object(cw, "resolve_execution_config", return_value=({"model": "gpt-6-luna", "effort": "low", "service_tier": "priority"}, "fast", "read-only", "")), \
+             patch.object(cw, "find_codex_cli", return_value="test-cli"), \
+             patch.object(cw, "get_app_server", return_value=srv):
+            rec = call(cw.TOOL_SINGLE, background=False, workspace=str(ROOT), task="check")
+            detail = call(cw.TOOL_GET_RESULT, run_id=rec["run_id"], task_id="task")
+            self.assertEqual(detail["model"], "未确认")
+            self.assertNotIn("model", cw.JOBS[rec["run_id"]]["progress"]["task"])
+
+    def test_batch_progress_tracks_submitted_running_model_and_completion(self):
+        started_two = threading.Barrier(3)
+        allow_finish = {k: threading.Event() for k in ("t1", "t2", "t3", "t4")}
+        call_lock = threading.Lock()
+        seen = []
+
+        def fake_run_task(task_id, on_progress=None, **kw):
+            with call_lock:
+                seen.append(task_id)
+                idx = len(seen)
+            if on_progress:
+                on_progress({"status": "running", "model": "gpt-6-luna" if task_id in ("t1", "t3") else "gpt-6.2-sol"})
+                on_progress({"last_action": "运行命令: rg"})
+            if idx <= 2:
+                started_two.wait(timeout=3)
+            self.assertTrue(allow_finish[task_id].wait(timeout=5))
+            if task_id == "t1":
+                return dict(id=task_id, status="failed", model="未确认", error="boom")
+            return dict(id=task_id, status="completed", model="gpt-6.2-sol", full_summary=f"ok-{task_id}")
+
+        items = [
+            {"id": "t1", "agent": "explorer", "task": "scan 1"},
+            {"id": "t2", "agent": "worker", "task": "edit 2"},
+            {"id": "t3", "agent": "explorer", "task": "scan 3"},
+            {"id": "t4", "agent": "worker", "task": "edit 4"},
+        ]
+        with patch.object(cw, "run_task", side_effect=fake_run_task):
+            try:
+                first = call(cw.TOOL_BATCH, workspace=str(ROOT), tasks=items, max_concurrency=2, background=True)
+                self.assertEqual((first["status"], first["submitted"], first["max_concurrency"]), ("running", 4, 2))
+                self.assertEqual(len(first["items"]), 4)
+                rid = first["run_id"]
+
+                started_two.wait(timeout=3)
+                mid = call(cw.TOOL_GET_RESULT, run_id=rid, wait_seconds=0)
+                self.assertEqual((mid["submitted"], mid["running"], mid["queued"], mid["finished"], mid["succeeded"], mid["failed"], mid["blocked"]), (4, 2, 2, 0, 0, 0, 0))
+                running_items = [x for x in mid["items"] if x["status"] == "running"]
+                queued_items = [x for x in mid["items"] if x["status"] == "queued"]
+                self.assertEqual(len(running_items), 2)
+                self.assertTrue(all("model" in x and x.get("last_action") == "运行命令: rg" for x in running_items))
+                self.assertTrue(all("model" not in x for x in queued_items))
+
+                # Complete t1 as failed while others still run
+                allow_finish["t1"].set()
+                t1_brief = call(cw.TOOL_GET_RESULT, run_id=rid, task_id="t1", wait_seconds=3, brief=True)
+                self.assertEqual(t1_brief["status"], "failed")
+                after_one = call(cw.TOOL_GET_RESULT, run_id=rid, wait_seconds=0)
+                self.assertEqual((after_one["finished"], after_one["succeeded"], after_one["failed"], after_one["blocked"]), (1, 0, 1, 0))
+                t1_row = next(x for x in after_one["items"] if x["id"] == "t1")
+                self.assertEqual(t1_row["status"], "failed")
+            finally:
+                for ev in allow_finish.values():
+                    ev.set()
+            final = call(cw.TOOL_GET_RESULT, run_id=rid, wait_seconds=5)
+            self.assertEqual(final["status"], "partial")
+            self.assertEqual(final["failed"], 1)

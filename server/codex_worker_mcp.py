@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -17,7 +18,7 @@ import time
 import tomllib
 import uuid
 
-VERSION = "2.0.3"
+VERSION = "2.1.0"
 SERVER_NAME = "codex-worker-mcp"
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
@@ -38,6 +39,7 @@ TOOL_GET_RESULT = "codex_get_result"
 MAX_BATCH_TASKS = 100
 MAX_REQUEST_SECONDS = 560  # Strictly below MCP timeoutSeconds=600
 MAX_BATCH_LINE_CHARS = 180
+MAX_ACTION_CHARS = 80
 MAX_STORED_RUNS = 32
 
 STDOUT_LOCK = threading.Lock()
@@ -290,6 +292,115 @@ def normalize_sandbox(value, fallback="未确认"):
     return fallback
 
 
+_SHELL_SKIP_WORDS = frozenset({"if", "for", "while", "try", "set", "export", "env", "unset", "local", "declare", "readonly", "typeset"})
+
+
+def _safe_cmd_verb(token):
+    cand = token.strip("\"'")
+    if not cand or cand.startswith(("$", "-")) or "=" in cand:
+        return ""
+    stem = Path(cand).stem
+    if not stem or stem.lower() in _SHELL_SKIP_WORDS or not re.fullmatch(r"[A-Za-z0-9_.-]{1,24}", stem):
+        return ""
+    return stem
+
+
+def _split_shell_tokens(text):
+    try:
+        return shlex.split(text, posix=True)
+    except ValueError:
+        return None
+
+
+def _extract_command_verb(raw_cmd):
+    if isinstance(raw_cmd, list):
+        tokens = [str(x).strip() for x in raw_cmd if str(x).strip()]
+    elif isinstance(raw_cmd, str):
+        tokens = _split_shell_tokens(raw_cmd.strip())
+        if not tokens:
+            return ""
+    else:
+        return ""
+    # Skip leading KEY=VAL env assignments (including quoted values with spaces)
+    while tokens and "=" in tokens[0]:
+        tokens.pop(0)
+    if not tokens:
+        return ""
+    head = Path(tokens[0]).stem.lower()
+    if head in ("powershell", "pwsh", "cmd", "sh", "bash", "zsh"):
+        for idx, tok in enumerate(tokens[1:], start=1):
+            if tok.lower() in ("-command", "-c", "/c") and idx + 1 < len(tokens):
+                script = " ".join(tokens[idx + 1 :])
+                # Cannot reliably split clauses when separators may appear inside quotes without full shell AST;
+                # parse with shlex first, then walk clause boundaries cleanly.
+                parts = _split_shell_tokens(script)
+                if not parts:
+                    return ""
+                clauses = []
+                cur = []
+                for p in parts:
+                    if p in (";", "&&", "||", "|"):
+                        if cur:
+                            clauses.append(cur)
+                            cur = []
+                    elif p.endswith(";") and len(p) > 1:
+                        cur.append(p[:-1])
+                        clauses.append(cur)
+                        cur = []
+                    else:
+                        cur.append(p)
+                if cur:
+                    clauses.append(cur)
+                for clause in clauses:
+                    if clause[0] == "&":
+                        clause = clause[1:]
+                    if not clause:
+                        continue
+                    if clause[0].startswith("$") or (len(clause) > 1 and clause[1] == "="):
+                        continue
+                    while clause and "=" in clause[0]:
+                        clause.pop(0)
+                    if not clause:
+                        continue
+                    verb = _safe_cmd_verb(clause[0])
+                    if verb:
+                        return verb
+                return ""
+        return ""
+    return _safe_cmd_verb(tokens[0])
+
+
+def _cap_action(text):
+    clean = re.sub(r"\s+", " ", text or "").strip()
+    return clean if len(clean) <= MAX_ACTION_CHARS else clean[: MAX_ACTION_CHARS - 1] + "…"
+
+
+def summarize_action(item):
+    if not isinstance(item, dict):
+        return None
+    kind = item.get("type")
+    if kind == "commandExecution":
+        verb = _extract_command_verb(item.get("command") or item.get("cmd"))
+        return _cap_action(f"运行命令: {verb}" if verb else "运行终端命令")
+    if kind == "fileChange":
+        changes = item.get("changes") or []
+        names = [Path(c["path"]).name for c in changes if isinstance(c, dict) and c.get("path")]
+        if not names:
+            return "修改文件"
+        first = names[0] if len(names[0]) <= 40 else names[0][:39] + "…"
+        return _cap_action(f"修改文件: {first}" if len(names) == 1 else f"修改文件: {first} 等 {len(names)} 处")
+    if kind in ("mcpToolCall", "toolCall"):
+        name = str(item.get("tool") or item.get("name") or "工具")[:24]
+        return _cap_action(f"调用工具: {name}")
+    if kind == "webSearch":
+        return "检索网页"
+    if kind == "reasoning":
+        return "思考中"
+    if kind == "agentMessage":
+        return "整理回复"
+    return None
+
+
 def resolve_execution_config(agent_name, sandbox, model, effort, speed):
     settings = load_settings()
     profile = load_agent_profile(agent_name) if settings.get("defaults_from") == "worker" or agent_name != "worker" else {}
@@ -523,6 +634,7 @@ class AppServerClient:
         thread_id=None,
         deadline=None,
         on_turn_started=None,
+        on_progress=None,
     ):
         started = time.monotonic()
         eff_deadline = deadline if deadline is not None else (started + 300)
@@ -594,6 +706,11 @@ class AppServerClient:
             dispatched = True
             turn_res = self.request("turn/start", turn_params, timeout=min(60, max(1, rem)))
             turn_id = (turn_res.get("turn") or {}).get("id") or turn_res.get("turnId")
+            if on_progress:
+                started_patch = {"status": "running"}
+                if th.get("model"):
+                    started_patch["model"] = th["model"]
+                on_progress(started_patch)
             if on_turn_started:
                 on_turn_started(tid, turn_id)
 
@@ -637,13 +754,17 @@ class AppServerClient:
                 if ev_tid and ev_tid != tid:
                     foreign_events += 1
                     continue
-                if method == "item/completed":
+                if method in ("item/started", "item/completed"):
                     ev_turn_id = ev_params.get("turnId")
                     if ev_turn_id and turn_id and ev_turn_id != turn_id:
                         foreign_events += 1
                         continue
                     item = ev_params.get("item") or {}
-                    if item.get("type") == "agentMessage":
+                    if on_progress:
+                        action = summarize_action(item)
+                        if action:
+                            on_progress({"last_action": action})
+                    if method == "item/completed" and item.get("type") == "agentMessage":
                         text = item.get("text")
                         if not text and isinstance(item.get("content"), list):
                             text = "".join(c.get("text", "") for c in item["content"] if isinstance(c, dict))
@@ -659,10 +780,10 @@ class AppServerClient:
             return {
                 "thread_id": tid,
                 "turn_id": turn_id,
-                "model": th.get("model") or model or "未确认",
-                "reasoning_effort": th.get("reasoningEffort") or effort or "未确认",
+                "model": th.get("model") or "未确认",
+                "reasoning_effort": th.get("reasoningEffort") or "未确认",
                 "sandbox": normalize_sandbox(th.get("sandbox"), sandbox),
-                "cli_service_tier": th.get("serviceTier") or service_tier or "未确认",
+                "cli_service_tier": th.get("serviceTier") or "未确认",
                 "status": "timeout" if timed_out else (turn_status or "unknown"),
                 "error": turn_error,
                 "reply": last_msg.strip(),
@@ -804,6 +925,7 @@ def run_task(
     batch_verify=None,
     task_id=None,
     deadline=None,
+    on_progress=None,
 ):
     started = time.monotonic()
     receipt = {
@@ -888,6 +1010,7 @@ def run_task(
             developer_instructions=dev_instructions,
             thread_id=session_id,
             deadline=eff_deadline,
+            on_progress=on_progress,
         )
         receipt["startup_ms"] = turn_res["startup_ms"]
         receipt["codex_ms"] = turn_res["codex_ms"]
@@ -919,6 +1042,8 @@ def run_task(
         receipt["status"] = "blocked" if raw_reply.startswith("[BLOCKED]") else "completed"
 
         if verify_cmd and receipt["status"] == "completed":
+            if on_progress:
+                on_progress({"last_action": "执行验收命令"})
             rem_for_verify = eff_deadline - time.monotonic()
             verify_start = time.monotonic()
             v_status, v_code, v_out = run_verify_cmd(ws, verify_cmd, rem_for_verify)
@@ -945,7 +1070,7 @@ def run_task(
     return receipt
 
 
-def run_batch(workspace, tasks, max_concurrency=None, timeout_seconds=480, verify_cmd=None, include_git=False, on_item=None):
+def run_batch(workspace, tasks, max_concurrency=None, timeout_seconds=480, verify_cmd=None, include_git=False, on_item=None, on_progress=None):
     t0 = time.monotonic()
     ws = validate_workspace(workspace)
 
@@ -1004,6 +1129,7 @@ def run_batch(workspace, tasks, max_concurrency=None, timeout_seconds=480, verif
             timeout_seconds=min(item_budget, MAX_REQUEST_SECONDS),
             task_id=label,
             deadline=item_deadline,
+            on_progress=(lambda patch, lbl=label: on_progress(lbl, patch)) if on_progress else None,
         )
         return idx, label, compact_receipt(rec), rec
 
@@ -1065,6 +1191,44 @@ def workspace_runs(workspace):
                          for rid in active + recent]}
 
 
+def _init_job_progress(name, args):
+    if name == TOOL_BATCH and isinstance(args.get("tasks"), list):
+        items = {}
+        for idx, item in enumerate(args["tasks"]):
+            if isinstance(item, dict):
+                label = item.get("id") if isinstance(item.get("id"), str) and item.get("id") else f"task-{idx + 1}"
+                agent = item.get("agent", "worker") if isinstance(item.get("agent", "worker"), str) else "worker"
+            else:
+                label, agent = f"task-{idx + 1}", "worker"
+            items[label] = {"id": label, "agent": agent, "status": "queued"}
+        submitted = len(args["tasks"])
+        mc = args.get("max_concurrency")
+        meta = {"submitted": submitted, "max_concurrency": min(mc, submitted) if isinstance(mc, int) and mc >= 1 else submitted}
+        return items, meta
+    agent = args.get("agent", "worker") if isinstance(args.get("agent", "worker"), str) else "worker"
+    return {"task": {"id": "task", "agent": agent, "status": "queued"}}, {"submitted": 1}
+
+
+def progress_snapshot(job):
+    items = [dict(v) for v in job["progress"].values()]
+    succeeded = sum(1 for x in items if x["status"] == "completed")
+    failed = sum(1 for x in items if x["status"] == "failed")
+    blocked = sum(1 for x in items if x["status"] == "blocked")
+    snap = {
+        "submitted": job["meta"]["submitted"],
+        "running": sum(1 for x in items if x["status"] == "running"),
+        "queued": sum(1 for x in items if x["status"] == "queued"),
+        "finished": succeeded + failed + blocked,
+        "succeeded": succeeded,
+        "failed": failed,
+        "blocked": blocked,
+        "items": items,
+    }
+    if "max_concurrency" in job["meta"]:
+        snap["max_concurrency"] = job["meta"]["max_concurrency"]
+    return snap
+
+
 def submit(name, args, background):
     # Explicit defaults and Windows path spelling do not create new work.
     signature = {"include_git": False, **args, "workspace": workspace_key(args["workspace"])}
@@ -1078,8 +1242,9 @@ def submit(name, args, background):
             owner = False
         else:
             run_id = uuid.uuid4().hex
+            progress, meta = _init_job_progress(name, args)
             job = {"done": threading.Event(), "changed": threading.Condition(STATE_LOCK),
-                   "receipt": {"status": "running"}, "details": {}}
+                   "receipt": {"status": "running"}, "details": {}, "progress": progress, "meta": meta}
             label = args.get("task", "")
             if name == TOOL_BATCH and isinstance(args.get("tasks"), list):
                 label = ", ".join(str(t.get("id") or t.get("task", ""))[:40]
@@ -1089,21 +1254,34 @@ def submit(name, args, background):
             JOBS[run_id] = job
             owner = True
 
+    def update_progress(label, patch):
+        with STATE_LOCK:
+            entry = job["progress"].get(label)
+            if entry is not None and entry["status"] not in ("completed", "failed", "blocked"):
+                entry.update(patch)
+
     def publish(label, detail):
         with job["changed"]:
             job["details"][label] = detail
+            entry = job["progress"].get(label)
+            if entry is not None:
+                entry["status"] = detail.get("status", "completed")
+                if detail.get("model") and detail["model"] != "未确认":
+                    entry["model"] = detail["model"]
+                entry.pop("last_action", None)
             job["changed"].notify_all()
 
     def execute():
         try:
             if name == TOOL_BATCH:
-                receipt, details = run_batch(**args, on_item=publish)
+                receipt, details = run_batch(**args, on_item=publish, on_progress=update_progress)
             else:
-                rec = run_task(**args)
+                rec = run_task(**args, on_progress=lambda patch: update_progress("task", patch))
                 receipt = compact_receipt(rec)
                 if args.get("include_git"):
                     receipt.update({k: v for k, v in rec.items() if k.startswith(("workspace_git_", "git_status_"))})
                 details = {"task": rec}
+                update_progress("task", {"status": rec.get("status", "completed"), **({"model": rec["model"]} if rec.get("model") and rec["model"] != "未确认" else {})})
         except Exception as exc:
             receipt, details = {"status": "failed", "error": str(exc)}, {}
         with STATE_LOCK:
@@ -1132,7 +1310,10 @@ def submit(name, args, background):
             execute()
     if not background:
         job["done"].wait()
-    return {"run_id": run_id, **job["receipt"]}
+    with STATE_LOCK:
+        if job["receipt"].get("status") == "running":
+            return {"run_id": run_id, "status": "running", **progress_snapshot(job)}
+        return {"run_id": run_id, **job["receipt"]}
 
 
 def dispatch(method, params):
@@ -1185,13 +1366,18 @@ def dispatch(method, params):
                 job["changed"].wait_for(lambda: label in job["details"] or job["done"].is_set(), wait)
                 detail = job["details"].get(label)
                 if detail is None:
-                    payload = {"status": "not_found"} if job["done"].is_set() else {"status": "running"}
+                    if job["done"].is_set():
+                        payload = {"status": "not_found"}
+                    else:
+                        item_prog = job["progress"].get(label)
+                        payload = dict(item_prog) if item_prog is not None else {"status": "running"}
                 elif args.get("brief") and label != "@batch":
                     payload = compact_receipt(detail)
                 else:
                     payload = detail
         elif not job["done"].wait(wait):
-            payload = {"status": "running"}
+            with STATE_LOCK:
+                payload = {"status": "running", **progress_snapshot(job)}
         else:
             payload = job["receipt"]
         payload = {**args, **payload}

@@ -1,6 +1,6 @@
 {
   "name": "codex-worker-mcp",
   "displayName": "Codex Worker MCP",
-  "version": "2.0.3",
+  "version": "2.1.0",
   "description": "Antigravity 主 Agent 直派本机 Codex CLI 的 MCP 插件；支持独立任务并发、共享验收、按 run_id 异步等待与短回执按需取原文。"
 }
